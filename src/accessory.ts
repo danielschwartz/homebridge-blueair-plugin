@@ -556,17 +556,7 @@ export class BlueAirAccessory {
           );
           break;
         case "humidity":
-          // Update humidity on main service
-          this.service.updateCharacteristic(
-            C.CurrentRelativeHumidity,
-            this.getCurrentRelativeHumidity(),
-          );
-          // Also update optional humidity sensor tile
-          this.updateOptionalCharacteristic(
-            "Humidity",
-            C.CurrentRelativeHumidity,
-            this.getCurrentRelativeHumidity(),
-          );
+          this.updateCurrentHumidity();
           break;
         case "brightness":
           this.updateOptionalCharacteristic(
@@ -657,10 +647,7 @@ export class BlueAirAccessory {
         C.TargetHumidifierDehumidifierState,
         this.getTargetHumidifierState(),
       );
-      this.service.updateCharacteristic(
-        C.CurrentRelativeHumidity,
-        this.getCurrentRelativeHumidity(),
-      );
+      this.updateCurrentHumidity();
       this.service.updateCharacteristic(
         C.RelativeHumidityHumidifierThreshold,
         this.getTargetRelativeHumidity(),
@@ -1052,12 +1039,39 @@ export class BlueAirAccessory {
     return null;
   }
 
+  private currentHumidity(): number | undefined {
+    const data = this.device.sensorData;
+    if (
+      this.deviceType === "humidifier" &&
+      Object.prototype.hasOwnProperty.call(data, "humidity") &&
+      data.humidity === undefined
+    ) {
+      // The API includes an explicit undefined when the live fallback has no sample.
+      return undefined;
+    }
+    return Math.max(0, Math.min(100, data.humidity || 0));
+  }
+
+  private humidityUnavailable() {
+    const { HapStatusError, HAPStatus } = this.platform.api.hap;
+    return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  }
+
+  private updateCurrentHumidity(): void {
+    const C = this.platform.Characteristic.CurrentRelativeHumidity;
+    const value = this.currentHumidity() ?? this.humidityUnavailable();
+    this.service.getCharacteristic(C).updateValue(value);
+    this.getOptionalService("Humidity")
+      ?.getCharacteristic(C)
+      .updateValue(value);
+  }
+
   getCurrentRelativeHumidity(): CharacteristicValue {
-    const humidity = Math.max(
-      0,
-      Math.min(100, this.device.sensorData.humidity || 0),
-    );
-    return humidity;
+    const value = this.currentHumidity();
+    if (value === undefined) {
+      throw this.humidityUnavailable();
+    }
+    return value;
   }
 
   /**

@@ -65,3 +65,33 @@ test("supplies missing humidifier humidity without changing target or REST readi
   sensors = [{ n: "h", v: 52 }];
   assert.equal((await poll())[0].sensorData.humidity, 52);
 });
+
+test("reports unavailable humidity only for a humidifier with a missing sample", () => {
+  const hap = require("hap-nodejs");
+  const { BlueAirAccessory } = require("../dist/accessory");
+  const C = hap.Characteristic.CurrentRelativeHumidity;
+  const current = new C();
+  const accessory = Object.assign(Object.create(BlueAirAccessory.prototype), {
+    deviceType: "humidifier",
+    device: { sensorData: { humidity: 47 } },
+    platform: { api: { hap }, Characteristic: hap.Characteristic },
+    service: { getCharacteristic: () => current },
+    optionalServices: new Map(),
+  });
+  accessory.updateCurrentHumidity();
+  assert.equal(current.value, 47);
+  accessory.device.sensorData.humidity = undefined;
+  accessory.updateCurrentHumidity();
+  assert.equal(current.statusCode, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.throws(
+    () => accessory.getCurrentRelativeHumidity(),
+    { hapStatus: hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE },
+  );
+  accessory.device.sensorData.humidity = 0;
+  accessory.updateCurrentHumidity();
+  assert.equal(current.statusCode, hap.HAPStatus.SUCCESS);
+  assert.equal(accessory.getCurrentRelativeHumidity(), 0);
+  accessory.deviceType = "air-purifier";
+  accessory.device.sensorData.humidity = undefined;
+  assert.equal(accessory.getCurrentRelativeHumidity(), 0);
+});
