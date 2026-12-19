@@ -8,6 +8,7 @@ import {
   getAwsConfig,
 } from "./Consts";
 import { Mutex } from "async-mutex";
+import { HumidityFeed, HumidityFeedAuth, isHumidity } from "./HumidityFeed";
 
 export type BlueAirDeviceDiscovery = {
   mac: string;
@@ -110,6 +111,8 @@ export default class BlueAirAwsApi {
 
   private accessToken: string;
   private blueAirApiUrl: string;
+  private readonly humidityFeed: HumidityFeed;
+  private closed = false;
 
   constructor(
     username: string,
@@ -121,6 +124,7 @@ export default class BlueAirAwsApi {
     this.blueAirApiUrl = `https://${config.restApiId}.execute-api.${config.awsRegion}.amazonaws.com/prod/c`;
 
     this.mutex = new Mutex();
+    this.humidityFeed = new HumidityFeed(config.awsRegion);
 
     this.logger
       .debug(`Creating BlueAir API instance with config: ${JSON.stringify(config)} and username: ${username}\
@@ -137,12 +141,20 @@ export default class BlueAirAwsApi {
 
     const { token, secret } = await this.gigyaApi.getGigyaSession();
     const { jwt } = await this.gigyaApi.getGigyaJWT(token, secret);
-    const { accessToken } = await this.getAwsAccessToken(jwt);
+    const { accessToken, humidityFeedAuth } = await this.getAwsAccessToken(jwt);
+    if (!this.closed) {
+      this.humidityFeed.setAuth(humidityFeedAuth);
+    }
 
     this.last_login = Date.now();
     this.accessToken = accessToken;
 
     this.logger.debug("Logged in");
+  }
+
+  close(): void {
+    this.closed = true;
+    this.humidityFeed.close();
   }
 
   async checkTokenExpiration(): Promise<void> {
@@ -178,6 +190,7 @@ export default class BlueAirAwsApi {
   async getDeviceStatus(
     accountUuid: string,
     uuids: string[],
+    humidifierIds: ReadonlySet<string> = new Set(),
   ): Promise<BlueAirDeviceStatus[]> {
     await this.checkTokenExpiration();
 
@@ -206,9 +219,13 @@ export default class BlueAirAwsApi {
 
         // Map sensor data using lookup table
         const sensorData: BlueAirDeviceSensorData = {};
-        for (const sensor of device.sensordata) {
+        for (const sensor of device.sensordata ?? []) {
           const key = BlueAirDeviceSensorDataMap[sensor.n];
-          if (key) {
+          if (key === "humidity") {
+            if (isHumidity(sensor.v)) {
+              sensorData.humidity = sensor.v;
+            }
+          } else if (key) {
             sensorData[key] = sensor.v;
           } else {
             this.logger.debug(
@@ -250,6 +267,17 @@ export default class BlueAirAwsApi {
       },
     );
 
+    const fallbackDevices = deviceStatuses.filter(
+      ({ id, sensorData }) =>
+        humidifierIds.has(id) && sensorData.humidity === undefined,
+    );
+    if (!this.closed) {
+      this.humidityFeed.watch(fallbackDevices.map(({ id }) => id));
+    }
+    for (const { id, sensorData } of fallbackDevices) {
+      // Include an explicit undefined so the accessory drops an expired sample.
+      sensorData.humidity = this.humidityFeed.read(id);
+    }
     return deviceStatuses;
   }
 
@@ -280,7 +308,7 @@ export default class BlueAirAwsApi {
 
   private async getAwsAccessToken(
     jwt: string,
-  ): Promise<{ accessToken: string }> {
+  ): Promise<{ accessToken: string; humidityFeedAuth?: HumidityFeedAuth }> {
     this.logger.debug("Getting AWS access token...");
 
     const response = await this.apiCall("/login", undefined, "POST", {
@@ -289,12 +317,26 @@ export default class BlueAirAwsApi {
     });
 
     if (!response.access_token) {
-      throw new Error(`AWS access token error: ${JSON.stringify(response)}`);
+      throw new Error("AWS login returned no access token");
     }
 
+    const {
+      "ba_X-Amz-CustomAuthorizer-Name": name,
+      "ba_X-Amz-CustomAuthorizer-Signature": signature,
+      "ba_X-Amz-CustomAuthorizer-Token": token,
+    } = response;
     this.logger.debug("AWS access token received");
     return {
       accessToken: response.access_token,
+      humidityFeedAuth:
+        typeof name === "string" &&
+        name &&
+        typeof signature === "string" &&
+        signature &&
+        typeof token === "string" &&
+        token
+          ? { name, signature, token }
+          : undefined,
     };
   }
 
@@ -326,14 +368,17 @@ export default class BlueAirAwsApi {
       });
       const json = await response.json();
       if (response.status !== 200) {
+        // Login responses can contain credentials, even on a failed response.
+        const details =
+          url === "/login" ? "AWS login failed" : JSON.stringify(json);
         // Check if this is a rate limit error (status 229)
         if (response.status === 229) {
           throw new Error(
-            `RATE_LIMIT:API rate limit exceeded (status ${response.status}): ${JSON.stringify(json)}`,
+            `RATE_LIMIT:API rate limit exceeded (status ${response.status}): ${details}`,
           );
         }
         throw new Error(
-          `API call error with status ${response.status}: ${response.statusText}, ${JSON.stringify(json)}`,
+          `API call error with status ${response.status}: ${response.statusText}, ${details}`,
         );
       }
       return json as T;

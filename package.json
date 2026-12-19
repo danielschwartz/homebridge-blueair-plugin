@@ -22,7 +22,8 @@
     "watch": "npm run build && npm link && nodemon --config config/nodemon.json",
     "build": "rimraf ./dist && tsc --project config/tsconfig.json",
     "prepublishOnly": "npm run lint && npm run build",
-    "format": "prettier --log-level warn --write \"**/*.ts\" --config config/prettierrc.json && npm run lint -- --fix"
+    "format": "prettier --log-level warn --write \"**/*.ts\" --config config/prettierrc.json && npm run lint -- --fix",
+    "test": "npm run build && node --test"
   },
   "keywords": [
     "homebridge-plugin",
@@ -49,7 +50,8 @@
   "dependencies": {
     "@homebridge/plugin-ui-utils": "^1.0.3",
     "async-mutex": "^0.5.0",
-    "lodash": "^4.17.21"
+    "lodash": "^4.17.21",
+    "mqtt": "5.18.0"
   },
   "homebridge": {
     "ui": "homebridge-ui/server.js"

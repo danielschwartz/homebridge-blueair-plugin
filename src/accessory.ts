@@ -1,3 +1,4 @@
+import { isHumidity } from "./api/HumidityFeed";
 import { FullBlueAirDeviceState } from "./api/BlueAirAwsApi";
 import {
   CharacteristicValue,
@@ -556,17 +557,7 @@ export class BlueAirAccessory {
           );
           break;
         case "humidity":
-          // Update humidity on main service
-          this.service.updateCharacteristic(
-            C.CurrentRelativeHumidity,
-            this.getCurrentRelativeHumidity(),
-          );
-          // Also update optional humidity sensor tile
-          this.updateOptionalCharacteristic(
-            "Humidity",
-            C.CurrentRelativeHumidity,
-            this.getCurrentRelativeHumidity(),
-          );
+          this.updateCurrentHumidity();
           break;
         case "brightness":
           this.updateOptionalCharacteristic(
@@ -657,10 +648,7 @@ export class BlueAirAccessory {
         C.TargetHumidifierDehumidifierState,
         this.getTargetHumidifierState(),
       );
-      this.service.updateCharacteristic(
-        C.CurrentRelativeHumidity,
-        this.getCurrentRelativeHumidity(),
-      );
+      this.updateCurrentHumidity();
       this.service.updateCharacteristic(
         C.RelativeHumidityHumidifierThreshold,
         this.getTargetRelativeHumidity(),
@@ -1052,11 +1040,23 @@ export class BlueAirAccessory {
     return null;
   }
 
+  private updateCurrentHumidity(): void {
+    const C = this.platform.Characteristic.CurrentRelativeHumidity;
+    const humidity = this.device.sensorData.humidity;
+    const value = isHumidity(humidity)
+      ? humidity
+      : new Error("Current humidity unavailable");
+    this.service.getCharacteristic(C).updateValue(value);
+    this.getOptionalService("Humidity")
+      ?.getCharacteristic(C)
+      .updateValue(value);
+  }
+
   getCurrentRelativeHumidity(): CharacteristicValue {
-    const humidity = Math.max(
-      0,
-      Math.min(100, this.device.sensorData.humidity || 0),
-    );
+    const humidity = this.device.sensorData.humidity;
+    if (!isHumidity(humidity)) {
+      throw new Error("Current humidity unavailable");
+    }
     return humidity;
   }
 
