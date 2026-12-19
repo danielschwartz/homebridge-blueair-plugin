@@ -8,7 +8,7 @@ import {
   getAwsConfig,
 } from "./Consts";
 import { Mutex } from "async-mutex";
-import { HumidityFeed, HumidityFeedAuth, isHumidity } from "./HumidityFeed";
+import { HumidityFeed, validHumidity } from "./HumidityFeed";
 
 export type BlueAirDeviceDiscovery = {
   mac: string;
@@ -111,20 +111,22 @@ export default class BlueAirAwsApi {
 
   private accessToken: string;
   private blueAirApiUrl: string;
-  private readonly humidityFeed: HumidityFeed;
-  private closed = false;
+  private readonly humidityFeed?: HumidityFeed;
 
   constructor(
     username: string,
     password: string,
     region: Region,
     private readonly logger: Logger,
+    enableHumidityFeed = false,
   ) {
     const config = getAwsConfig(region);
+    if (enableHumidityFeed) {
+      this.humidityFeed = new HumidityFeed(config.awsRegion);
+    }
     this.blueAirApiUrl = `https://${config.restApiId}.execute-api.${config.awsRegion}.amazonaws.com/prod/c`;
 
     this.mutex = new Mutex();
-    this.humidityFeed = new HumidityFeed(config.awsRegion);
 
     this.logger
       .debug(`Creating BlueAir API instance with config: ${JSON.stringify(config)} and username: ${username}\
@@ -141,10 +143,7 @@ export default class BlueAirAwsApi {
 
     const { token, secret } = await this.gigyaApi.getGigyaSession();
     const { jwt } = await this.gigyaApi.getGigyaJWT(token, secret);
-    const { accessToken, humidityFeedAuth } = await this.getAwsAccessToken(jwt);
-    if (!this.closed) {
-      this.humidityFeed.setAuth(humidityFeedAuth);
-    }
+    const { accessToken } = await this.getAwsAccessToken(jwt);
 
     this.last_login = Date.now();
     this.accessToken = accessToken;
@@ -153,8 +152,7 @@ export default class BlueAirAwsApi {
   }
 
   close(): void {
-    this.closed = true;
-    this.humidityFeed.close();
+    this.humidityFeed?.close();
   }
 
   async checkTokenExpiration(): Promise<void> {
@@ -190,7 +188,6 @@ export default class BlueAirAwsApi {
   async getDeviceStatus(
     accountUuid: string,
     uuids: string[],
-    humidifierIds: ReadonlySet<string> = new Set(),
   ): Promise<BlueAirDeviceStatus[]> {
     await this.checkTokenExpiration();
 
@@ -221,11 +218,7 @@ export default class BlueAirAwsApi {
         const sensorData: BlueAirDeviceSensorData = {};
         for (const sensor of device.sensordata ?? []) {
           const key = BlueAirDeviceSensorDataMap[sensor.n];
-          if (key === "humidity") {
-            if (isHumidity(sensor.v)) {
-              sensorData.humidity = sensor.v;
-            }
-          } else if (key) {
+          if (key) {
             sensorData[key] = sensor.v;
           } else {
             this.logger.debug(
@@ -267,16 +260,18 @@ export default class BlueAirAwsApi {
       },
     );
 
-    const fallbackDevices = deviceStatuses.filter(
-      ({ id, sensorData }) =>
-        humidifierIds.has(id) && sensorData.humidity === undefined,
-    );
-    if (!this.closed) {
-      this.humidityFeed.watch(fallbackDevices.map(({ id }) => id));
-    }
-    for (const { id, sensorData } of fallbackDevices) {
-      // Include an explicit undefined so the accessory drops an expired sample.
-      sensorData.humidity = this.humidityFeed.read(id);
+    if (this.humidityFeed) {
+      // Discovery's device type is not saved by the setup UI. Identify
+      // humidifiers by their target attribute in the device's own status.
+      const needsHumidity = deviceStatuses.filter(
+        ({ state, sensorData }) =>
+          !validHumidity(sensorData.humidity) &&
+          ("HumidityTarget" in state || "autorh" in state),
+      );
+      this.humidityFeed.watch(needsHumidity.map(({ id }) => id));
+      for (const { id, sensorData } of needsHumidity) {
+        sensorData.humidity = this.humidityFeed.read(id);
+      }
     }
     return deviceStatuses;
   }
@@ -308,7 +303,7 @@ export default class BlueAirAwsApi {
 
   private async getAwsAccessToken(
     jwt: string,
-  ): Promise<{ accessToken: string; humidityFeedAuth?: HumidityFeedAuth }> {
+  ): Promise<{ accessToken: string }> {
     this.logger.debug("Getting AWS access token...");
 
     const response = await this.apiCall("/login", undefined, "POST", {
@@ -317,26 +312,13 @@ export default class BlueAirAwsApi {
     });
 
     if (!response.access_token) {
-      throw new Error("AWS login returned no access token");
+      throw new Error("AWS access token missing from login response");
     }
 
-    const {
-      "ba_X-Amz-CustomAuthorizer-Name": name,
-      "ba_X-Amz-CustomAuthorizer-Signature": signature,
-      "ba_X-Amz-CustomAuthorizer-Token": token,
-    } = response;
+    this.humidityFeed?.setAuth(response);
     this.logger.debug("AWS access token received");
     return {
       accessToken: response.access_token,
-      humidityFeedAuth:
-        typeof name === "string" &&
-        name &&
-        typeof signature === "string" &&
-        signature &&
-        typeof token === "string" &&
-        token
-          ? { name, signature, token }
-          : undefined,
     };
   }
 
@@ -368,17 +350,15 @@ export default class BlueAirAwsApi {
       });
       const json = await response.json();
       if (response.status !== 200) {
-        // Login responses can contain credentials, even on a failed response.
-        const details =
-          url === "/login" ? "AWS login failed" : JSON.stringify(json);
+        const errorDetail = url === "/login" ? "" : `, ${JSON.stringify(json)}`;
         // Check if this is a rate limit error (status 229)
         if (response.status === 229) {
           throw new Error(
-            `RATE_LIMIT:API rate limit exceeded (status ${response.status}): ${details}`,
+            `RATE_LIMIT:API rate limit exceeded (status ${response.status})${errorDetail}`,
           );
         }
         throw new Error(
-          `API call error with status ${response.status}: ${response.statusText}, ${details}`,
+          `API call error with status ${response.status}: ${response.statusText}${errorDetail}`,
         );
       }
       return json as T;

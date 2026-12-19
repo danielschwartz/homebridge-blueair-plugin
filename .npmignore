@@ -1,4 +1,4 @@
-# Ignore source code and tests
+# Ignore source code
 src
 test
 

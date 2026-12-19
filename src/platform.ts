@@ -63,8 +63,8 @@ export class BlueAirPlatform
       this.platformConfig.password,
       this.platformConfig.region,
       log,
+      true,
     );
-
     this.api.on("shutdown", () => this.blueAirApi.close());
 
     this.api.on("didFinishLaunching", async () => {
@@ -104,7 +104,6 @@ export class BlueAirPlatform
       const devices = await this.blueAirApi.getDeviceStatus(
         this.platformConfig.accountUuid,
         this.existingUuids,
-        this.humidifierIds(),
       );
       for (const device of devices) {
         const blueAirDevice = this.devices.find((d) => d.id === device.id);
@@ -180,7 +179,6 @@ export class BlueAirPlatform
       const devices = await this.blueAirApi.getDeviceStatus(
         this.platformConfig.accountUuid,
         uuids,
-        this.humidifierIds(),
       );
 
       // Log status at startup for visibility
@@ -352,14 +350,6 @@ export class BlueAirPlatform
       this.log.error("Error getting available devices:", error);
       return [];
     }
-  }
-
-  private humidifierIds(): ReadonlySet<string> {
-    return new Set(
-      this.platformConfig.devices
-        .filter((device) => this.isHumidifierDevice(device))
-        .map(({ id }) => id),
-    );
   }
 
   private isHumidifierDevice(deviceConfig: {

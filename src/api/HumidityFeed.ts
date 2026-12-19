@@ -1,146 +1,134 @@
 import { connect, MqttClient } from "mqtt";
 import { performance } from "node:perf_hooks";
 
-// Blueair's AWS IoT broker and sensor topic protocol:
-// https://github.com/dahlb/blueair_api/blob/main/docs/mqtt.md
-const BROKERS: Partial<Record<string, string>> = {
+// Broker endpoints and sensor topic: github.com/dahlb/blueair_api/blob/main/docs/mqtt.md
+const brokers: Partial<Record<string, string>> = {
   "us-east-2": "a3tpdpjvxk6yog-ats.iot.us-east-2.amazonaws.com",
   "eu-west-1": "a3tpdpjvxk6yog-ats.iot.eu-west-1.amazonaws.com",
   "cn-north-1": "a2du5f95w7oz2a.ats.iot.cn-north-1.amazonaws.com.cn",
 };
-const SAMPLE_TTL_MS = 120_000;
-const RESUBSCRIBE_MS = 60_000;
-const DEVICE_ID = /^[a-zA-Z0-9_-]+$/;
+const authKeys = ["Name", "Signature", "Token"].map(
+  (suffix) => `X-Amz-CustomAuthorizer-${suffix}`,
+);
 
-export type HumidityFeedAuth = {
-  name: string;
-  signature: string;
-  token: string;
-};
-
-export function isHumidity(value: unknown): value is number {
-  return typeof value === "number" && value >= 0 && value <= 100;
-}
+export const validHumidity = (value: unknown): value is number =>
+  typeof value === "number" && value >= 0 && value <= 100;
 
 export class HumidityFeed {
   private client?: MqttClient;
-  private auth?: HumidityFeedAuth;
   private timer?: NodeJS.Timeout;
-  private topics = new Map<string, string>();
-  private samples = new Map<string, { value: number; receivedAt: number }>();
+  private headers?: Record<string, string>;
+  private subscriptions: string[] = [];
+  private samples = new Map<string, { value: number; at: number }>();
+  private closed = false;
 
   constructor(
-    private readonly awsRegion: string,
+    private readonly region: string,
     private readonly open = connect,
-    private readonly now = () => performance.now(),
   ) {}
 
-  // Login rotation changes the handshake headers; close old sessions before use.
-  setAuth(auth?: HumidityFeedAuth): void {
-    this.disconnect();
-    this.auth = auth;
-  }
-
-  watch(deviceIds: string[]): void {
-    const wanted = new Map(
-      deviceIds
-        .filter((id) => DEVICE_ID.test(id))
-        .map((id) => [`d/${id}/s/5s`, id]),
-    );
-    if (
-      wanted.size !== this.topics.size ||
-      [...wanted.keys()].some((topic) => !this.topics.has(topic))
-    ) {
-      for (const [topic, id] of this.topics) {
-        if (!wanted.has(topic)) {
-          this.samples.delete(id);
-        }
-      }
-      this.disconnect();
-      this.topics = wanted;
-    }
-    const broker = BROKERS[this.awsRegion];
-    const auth = this.auth;
-    if (this.client || !broker || !auth || !wanted.size) {
+  setAuth(login: Record<string, unknown>): void {
+    if (this.closed) {
       return;
     }
-    let client: MqttClient;
+    this.disconnect();
+    const headers = Object.fromEntries(
+      authKeys.map((k) => [k, login[`ba_${k}`]]),
+    );
+    this.headers = Object.values(headers).every(
+      (v) => typeof v === "string" && v,
+    )
+      ? (headers as Record<string, string>)
+      : undefined;
+  }
+
+  watch(ids: string[]): void {
+    const topics = ids
+      .filter((id) => /^[\w-]+$/.test(id))
+      .map((id) => `d/${id}/s/5s`)
+      .sort();
+    if (topics.join() !== this.subscriptions.join()) {
+      this.disconnect();
+      this.subscriptions = topics;
+    }
+    const broker = brokers[this.region];
+    if (
+      this.closed ||
+      this.client ||
+      !broker ||
+      !this.headers ||
+      !topics.length
+    ) {
+      return;
+    }
     try {
-      client = this.open(`wss://${broker}/mqtt`, {
+      const client = this.open(`wss://${broker}/mqtt`, {
         connectTimeout: 10_000,
         reconnectPeriod: 30_000,
         reconnectOnConnackError: true,
         resubscribe: false,
         wsOptions: {
-          followRedirects: false,
+          headers: this.headers,
           rejectUnauthorized: true,
-          headers: {
-            "X-Amz-CustomAuthorizer-Name": auth.name,
-            "X-Amz-CustomAuthorizer-Signature": auth.signature,
-            "X-Amz-CustomAuthorizer-Token": auth.token,
-          },
+          followRedirects: false,
         },
       });
-    } catch {
-      // A synchronous MQTT setup error must not block REST status.
-      return;
-    }
-    this.client = client;
-    const subscribe = () => {
-      if (this.client === client && client.connected) {
-        client.subscribe([...this.topics.keys()], { qos: 0 });
-      }
-    };
-    client.on("connect", subscribe);
-    // Subscribing again keeps the device's real-time stream from expiring.
-    this.timer = setInterval(subscribe, RESUBSCRIBE_MS);
-    this.timer.unref();
-    // A feed failure must not interrupt REST status or device controls. Do not
-    // log MQTT errors or handshake details because they can include credentials.
-    client.on("error", () => {});
-    client.on("message", (topic, payload, packet) => {
-      const id = this.topics.get(topic);
-      if (this.client !== client || !id || packet.retain) {
-        return;
-      }
-      try {
-        const sensors: unknown = JSON.parse(payload.toString());
-        if (!Array.isArray(sensors)) {
+      this.client = client;
+      const subscribe = () => {
+        if (client.connected) {
+          client.subscribe(topics);
+        }
+      };
+      client.on("connect", subscribe);
+      // Renew the device-side streaming TTL.
+      this.timer = setInterval(subscribe, 60_000).unref();
+      client.on("error", () => {}); // Keep REST working; do not log handshake details.
+      client.on("message", (topic, payload, packet) => {
+        if (
+          this.client !== client ||
+          packet.retain ||
+          !topics.includes(topic)
+        ) {
           return;
         }
-        for (const sensor of sensors) {
-          if (sensor?.n === "h" && isHumidity(sensor.v)) {
-            this.samples.set(id, { value: sensor.v, receivedAt: this.now() });
-            return;
+        try {
+          const sensors: unknown = JSON.parse(payload.toString());
+          const reading =
+            Array.isArray(sensors) &&
+            sensors.find((s) => s?.n === "h" && validHumidity(s.v));
+          if (reading) {
+            this.samples.set(topic, {
+              value: reading.v,
+              at: performance.now(),
+            });
           }
+        } catch {
+          // Ignore malformed sensor payloads.
         }
-      } catch {
-        // A malformed payload is not a humidity reading.
-      }
-    });
+      });
+    } catch {
+      // A feed setup failure must not interrupt REST.
+    }
   }
 
-  read(deviceId: string): number | undefined {
-    const sample = this.samples.get(deviceId);
-    if (sample && this.now() - sample.receivedAt < SAMPLE_TTL_MS) {
-      return sample.value;
-    }
+  read(id: string): number | undefined {
+    const sample = this.samples.get(`d/${id}/s/5s`);
+    return sample && performance.now() - sample.at < 120_000
+      ? sample.value
+      : undefined;
   }
 
   close(): void {
+    this.closed = true;
+    this.headers = undefined;
     this.disconnect();
-    this.auth = undefined;
-    this.topics.clear();
-    this.samples.clear();
   }
 
   private disconnect(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
+    clearInterval(this.timer);
     const client = this.client;
     this.client = undefined;
     client?.end(true);
+    this.samples.clear();
   }
 }
