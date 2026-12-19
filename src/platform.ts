@@ -63,7 +63,9 @@ export class BlueAirPlatform
       this.platformConfig.password,
       this.platformConfig.region,
       log,
+      true,
     );
+    this.api.on("shutdown", () => this.blueAirApi.close());
 
     this.api.on("didFinishLaunching", async () => {
       // Skip API initialization if credentials are missing (first-time setup)
