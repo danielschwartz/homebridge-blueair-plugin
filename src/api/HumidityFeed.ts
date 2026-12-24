@@ -48,6 +48,8 @@ export class HumidityFeed {
     )
       ? (headers as Record<string, string>)
       : undefined;
+    // A control write can renew credentials long before the next status poll.
+    this.connectIfNeeded();
   }
 
   watch(ids: string[]): void {
@@ -64,6 +66,11 @@ export class HumidityFeed {
       }
       this.subscriptions = topics;
     }
+    this.connectIfNeeded();
+  }
+
+  private connectIfNeeded(): void {
+    const topics = this.subscriptions;
     const broker = brokers[this.region];
     if (this.closed || this.client || !topics.length) {
       return;

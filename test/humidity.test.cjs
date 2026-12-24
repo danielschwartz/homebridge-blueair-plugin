@@ -195,6 +195,67 @@ test("reauthentication keeps the original 120-second sample deadline", (t) => {
   assert.deepEqual(warnings, []);
 });
 
+test("write-triggered reauthentication resumes humidity before a failed status poll", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const api = new Api(
+    "",
+    "",
+    Region.US,
+    { debug() {}, warn: assert.fail },
+    {
+      onSample() {},
+    },
+  );
+  t.after(() => api.close());
+  const feed = api.humidityFeed;
+  const first = mockClient();
+  const next = mockClient();
+  const end = t.mock.method(first, "end");
+  const subscribe = t.mock.method(next, "subscribe");
+  const clients = [first, next];
+  const open = t.mock.method(feed, "open", () => clients.shift());
+  feed.setAuth(login);
+  feed.watch(["a"]);
+  sample(first, "a", 45);
+
+  api.gigyaApi.getGigyaSession = async () => ({
+    token: "mock",
+    secret: "mock",
+  });
+  api.gigyaApi.getGigyaJWT = async () => ({ jwt: "mock" });
+  const token = "X-Amz-CustomAuthorizer-Token";
+  api.apiCall = async (path) => {
+    if (path === "/login") {
+      return { ...login, access_token: "mock", [`ba_${token}`]: "renewed" };
+    }
+    if (path === "/account/r/initial") throw new Error("status unavailable");
+    assert.equal(path, "/a/a/standby");
+    return {};
+  };
+
+  now = 119_999;
+  await api.setDeviceStatus("a", "standby", false);
+  assert.equal(end.mock.callCount(), 1);
+  assert.equal(open.mock.callCount(), 2);
+  assert.equal(
+    open.mock.calls[1].arguments[1].wsOptions.headers[token],
+    "renewed",
+  );
+  next.emit("connect");
+  assert.deepEqual(subscribe.mock.calls[0].arguments[0], ["d/a/s/5s"]);
+  await assert.rejects(
+    api.getDeviceStatus("account", ["a"]),
+    /status unavailable/,
+  );
+  sample(first, "a", 91);
+  assert.equal(feed.read("a"), 45);
+  now = 120_000;
+  assert.equal(feed.read("a"), undefined);
+  sample(next, "a", 46);
+  assert.equal(feed.read("a"), 46);
+});
+
 test("SUBACK refusal, missed acknowledgement and recovery are bounded", (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const client = mockClient();
