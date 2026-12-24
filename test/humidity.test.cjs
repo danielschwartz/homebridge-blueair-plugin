@@ -26,7 +26,12 @@ function sample(client, id, value, retain = false) {
 function mockClient() {
   return Object.assign(new EventEmitter(), {
     connected: true,
-    subscribe() {},
+    subscribe(topics, callback) {
+      callback(
+        null,
+        topics.map((topic) => ({ topic, qos: 0 })),
+      );
+    },
     end() {
       this.emit("close");
     },
@@ -36,7 +41,7 @@ function mockClient() {
 function setup(t, open) {
   const warnings = [];
   const logger = { debug() {}, warn: (...args) => warnings.push(args) };
-  const api = new Api("", "", Region.US, logger, true);
+  const api = new Api("", "", Region.US, logger, { ids: [], onSample() {} });
   const feed = api.humidityFeed;
   t.mock.method(feed, "open", open);
   t.after(() => api.close());
@@ -65,11 +70,11 @@ function setup(t, open) {
 
 test("supplies missing humidifier humidity without changing target or REST readings", async (t) => {
   const client = mockClient();
-  client.subscribe = (topics) =>
-    assert.deepEqual(topics, ["d/humidifier/s/5s"]);
+  const subscribe = t.mock.method(client, "subscribe");
   const { poll, sensors } = setup(t, () => client);
   assert.equal((await poll())[0].sensorData.humidity, undefined);
   client.emit("connect");
+  assert.deepEqual(subscribe.mock.calls[0].arguments[0], ["d/humidifier/s/5s"]);
   for (const [id, value, retain] of [
     ["purifier", 20, false],
     ["humidifier", 30, true],
@@ -190,32 +195,200 @@ test("reauthentication keeps the original 120-second sample deadline", (t) => {
   assert.deepEqual(warnings, []);
 });
 
-test("reports unavailable humidity only for a humidifier with a missing sample", () => {
-  const hap = require("hap-nodejs");
-  const { BlueAirAccessory } = require("../dist/accessory");
-  const C = hap.Characteristic.CurrentRelativeHumidity;
-  const current = new C();
-  const accessory = Object.assign(Object.create(BlueAirAccessory.prototype), {
-    deviceType: "humidifier",
-    device: { sensorData: { humidity: 47 } },
-    platform: { api: { hap }, Characteristic: hap.Characteristic },
-    service: { getCharacteristic: () => current },
-    optionalServices: new Map(),
+test("SUBACK refusal, missed acknowledgement and recovery are bounded", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const client = mockClient();
+  const { feed, warnings } = setup(t, () => client);
+  const callbacks = [];
+  client.subscribe = (_, cb) => callbacks.push(cb);
+  client.stream = { destroy: () => client.emit("close") };
+  feed.watch(["a"]);
+  client.emit("connect");
+  callbacks.shift()(new Error("private"));
+  t.mock.timers.tick(60_000);
+  callbacks.shift()(null, [{ qos: 128 }]);
+  assert.deepEqual(warnings, [warning]);
+  t.mock.timers.tick(60_000);
+  callbacks.shift()(null, [{ qos: 0 }]);
+  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(warnings, [warning, warning]);
+  client.emit("connect");
+  callbacks.shift()(null, [{ qos: 0 }]); // expired attempt
+  callbacks.shift()(new Error("private"));
+  assert.equal(warnings.length, 2);
+  sample(client, "a", 43);
+  client.emit("close");
+  assert.deepEqual(warnings, [warning, warning, warning]);
+});
+
+// Exercise the real HAP JSON and HTTP status paths without publishing a bridge.
+function hapRequest(server, method, ids, data) {
+  return new Promise((resolve) => {
+    let status;
+    server.handleCharacteristics(
+      { isAuthenticated: () => true },
+      new URL("http://localhost/characteristics?id=" + ids.join(",")),
+      { method },
+      JSON.stringify(data),
+      {
+        writeHead(code) {
+          status = code;
+        },
+        end(body) {
+          resolve({ status, body: body && JSON.parse(body) });
+        },
+      },
+    );
   });
-  accessory.updateCurrentHumidity();
-  assert.equal(current.value, 47);
-  accessory.device.sensorData.humidity = undefined;
-  accessory.updateCurrentHumidity();
-  assert.equal(current.statusCode, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-  assert.throws(
-    () => accessory.getCurrentRelativeHumidity(),
-    { hapStatus: hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE },
+}
+
+test("Homebridge controls remain usable before, during and after live readings", async (t) => {
+  const { HomebridgeAPI } = require("homebridge/lib/api");
+  const api = new HomebridgeAPI();
+  const { Service: S, Characteristic: C, HAPServer, uuid } = api.hap;
+  let Platform;
+  api.on("registerPlatform", (_, ctor) => {
+    Platform = ctor;
+  });
+  require("..")(api);
+  const config = {
+    username: "mock",
+    password: "mock",
+    accountUuid: "account",
+    region: Region.US,
+    devices: [
+      {
+        id: "a",
+        name: "Bedroom",
+        model: "DreamWell",
+        targetHumidityAttribute: "custom",
+      },
+    ],
+  };
+  const log = { info() {}, warn() {}, debug() {}, error: assert.fail };
+  const platform = new Platform(log, config, api);
+  const cached = new api.platformAccessory("Bedroom", uuid.generate("a"));
+  cached
+    .addService(S.HumidifierDehumidifier, "Bedroom")
+    .getCharacteristic(C.TargetHumidifierDehumidifierState)
+    .updateValue(1);
+  const tile = cached.addService(S.HumiditySensor, "Humidity", "Humidity");
+  tile.getCharacteristic(C.CurrentRelativeHumidity).updateValue(78);
+  platform.configureAccessory(cached);
+  const aws = platform.blueAirApi;
+  const feed = aws.humidityFeed;
+  const client = mockClient();
+  t.mock.method(feed, "open", () => client);
+  aws.login = async () => feed.setAuth(login);
+  aws.checkTokenExpiration = async () => {};
+  const sensors = [];
+  const writes = [];
+  aws.apiCall = async (path, data) => {
+    if (path !== "/account/r/initial") {
+      await new Promise(setImmediate);
+      writes.push([path, data]);
+      return {};
+    }
+    return {
+      deviceInfo: [
+        {
+          id: "a",
+          configuration: { di: { name: "Bedroom" } },
+          states: [
+            { n: "standby", vb: false },
+            { n: "custom", v: 50 },
+          ],
+          sensordata: sensors,
+        },
+      ],
+    };
+  };
+  t.after(() => {
+    api.emit("shutdown");
+    clearTimeout(platform.polling);
+  });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await platform.getInitialDeviceStates();
+  const accessory = cached._associatedHAPAccessory;
+  const main = cached.getService(S.HumidifierDehumidifier);
+  assert.equal(cached.getServiceById(S.HumiditySensor, "Humidity"), tile);
+  accessory.aid = 1;
+  let iid = 1;
+  for (const service of accessory.services) {
+    service.iid = iid++;
+    for (const c of service.characteristics) c.iid = iid++;
+  }
+  const server = new HAPServer({});
+  server.on(
+    "get-characteristics",
+    accessory.handleGetCharacteristics.bind(accessory),
   );
-  accessory.device.sensorData.humidity = 0;
-  accessory.updateCurrentHumidity();
-  assert.equal(current.statusCode, hap.HAPStatus.SUCCESS);
-  assert.equal(accessory.getCurrentRelativeHumidity(), 0);
-  accessory.deviceType = "air-purifier";
-  accessory.device.sensorData.humidity = undefined;
-  assert.equal(accessory.getCurrentRelativeHumidity(), 0);
+  server.on(
+    "set-characteristics",
+    accessory.handleSetCharacteristics.bind(accessory),
+  );
+  const fields = [
+    C.CurrentRelativeHumidity,
+    C.Active,
+    C.CurrentHumidifierDehumidifierState,
+    C.TargetHumidifierDehumidifierState,
+    C.RelativeHumidityHumidifierThreshold,
+  ].map((key) => main.getCharacteristic(key));
+  fields.push(tile.getCharacteristic(C.CurrentRelativeHumidity));
+  const ids = fields.map((c) => "1." + c.iid);
+  async function check(humidity) {
+    const { status, body } = await hapRequest(server, "GET", ids);
+    assert.equal(status, 200);
+    const values = fields.map(
+      (c) => body.characteristics.find((r) => r.iid === c.iid).value,
+    );
+    assert.deepEqual(values, [humidity, 1, 2, 1, 50, humidity]);
+    for (const c of [fields[0], fields[5]]) {
+      assert.equal(c.statusCode, 0);
+      assert.equal((await c.toHAP(undefined, true)).value, humidity);
+      assert.equal((await c.toHAP(undefined, false)).value, humidity);
+    }
+  }
+  await check(null);
+  const changes = [];
+  fields[0].on("change", ({ newValue }) => changes.push(newValue));
+  sample(client, "a", 47);
+  assert.deepEqual(changes, [47]);
+  await check(47);
+  now = 90_000;
+  t.mock.timers.tick(now);
+  await platform.getValidDevicesStatus(); // same cached sample, original timestamp
+  clearTimeout(platform.polling); // no more REST polls before expiry
+  now = 119_999;
+  t.mock.timers.tick(29_999);
+  await check(47);
+  now++;
+  assert.equal(await fields[0].handleGetRequest(), null); // even before the timer runs
+  t.mock.timers.tick(1);
+  assert.deepEqual(changes, [47, null]);
+  await check(null);
+  sample(client, "a", 0);
+  await check(0);
+  now += 120_000;
+  t.mock.timers.tick(120_000);
+  await check(null);
+  const write = await hapRequest(server, "PUT", [], {
+    characteristics: [{ aid: 1, iid: fields[1].iid, value: 0 }],
+  });
+  assert.equal(write.status, 204);
+  assert.deepEqual(writes, [["/a/a/standby", { n: "standby", vb: true }]]);
+  sample(client, "a", 49);
+  assert.equal(fields[0].value, 49);
+  sensors.push({ n: "h", v: 53 });
+  await platform.getValidDevicesStatus();
+  await new Promise(setImmediate);
+  sample(client, "a", 99);
+  await check(53);
+  clearTimeout(platform.polling);
+  now += 120_000;
+  t.mock.timers.tick(120_000);
+  await check(53); // old MQTT timer cannot erase the REST reading
 });

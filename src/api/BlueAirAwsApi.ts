@@ -1,5 +1,5 @@
 import { Logger } from "homebridge";
-import { Region } from "../utils";
+import { detectCapabilities, Region } from "../utils";
 import GigyaApi from "./GigyaApi";
 import {
   BLUEAIR_API_TIMEOUT,
@@ -8,7 +8,7 @@ import {
   getAwsConfig,
 } from "./Consts";
 import { Mutex } from "async-mutex";
-import { HumidityFeed, validHumidity } from "./HumidityFeed";
+import { HumidityFeed, HumiditySample, validHumidity } from "./HumidityFeed";
 
 export type BlueAirDeviceDiscovery = {
   mac: string;
@@ -68,6 +68,7 @@ export type BlueAirDeviceStatus = {
   name: string;
   state: BlueAirDeviceState;
   sensorData: BlueAirDeviceSensorData;
+  mqttHumidityAt?: number;
 };
 
 type BlueAirSetStateBody = {
@@ -118,11 +119,15 @@ export default class BlueAirAwsApi {
     password: string,
     region: Region,
     private readonly logger: Logger,
-    enableHumidityFeed = false,
+    private readonly humidity?: {
+      ids?: string[];
+      onSample: (id: string, sample: HumiditySample) => void;
+    },
   ) {
     const config = getAwsConfig(region);
-    if (enableHumidityFeed) {
+    if (humidity) {
       this.humidityFeed = new HumidityFeed(config.awsRegion, logger);
+      this.humidityFeed.onSample = humidity.onSample;
     }
     this.blueAirApiUrl = `https://${config.restApiId}.execute-api.${config.awsRegion}.amazonaws.com/prod/c`;
 
@@ -261,16 +266,17 @@ export default class BlueAirAwsApi {
     );
 
     if (this.humidityFeed) {
-      // Discovery's device type is not saved by the setup UI. Identify
-      // humidifiers by their target attribute in the device's own status.
       const needsHumidity = deviceStatuses.filter(
-        ({ state, sensorData }) =>
+        ({ id, state, sensorData }) =>
           !validHumidity(sensorData.humidity) &&
-          ("HumidityTarget" in state || "autorh" in state),
+          (this.humidity?.ids?.includes(id) ||
+            detectCapabilities(state, sensorData).hasHumidityTarget),
       );
       this.humidityFeed.watch(needsHumidity.map(({ id }) => id));
-      for (const { id, sensorData } of needsHumidity) {
-        sensorData.humidity = this.humidityFeed.read(id);
+      for (const device of needsHumidity) {
+        const sample = this.humidityFeed.readSample(device.id);
+        device.sensorData.humidity = sample?.value;
+        device.mqttHumidityAt = sample?.at;
       }
     }
     return deviceStatuses;

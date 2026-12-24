@@ -14,6 +14,8 @@ import {
 } from "./api/BlueAirAwsApi";
 import { Mutex } from "async-mutex";
 import { AQI } from "./constants";
+import { performance } from "node:perf_hooks";
+import { HUMIDITY_TTL } from "./api/HumidityFeed";
 
 export type BlueAirSensorDataWithAqi = BlueAirDeviceSensorData & {
   aqi?: number;
@@ -62,6 +64,8 @@ export class BlueAirDevice extends EventEmitter {
 
   private mutex: Mutex;
   private currentChanges: PendingChanges;
+  private humidityTimer?: NodeJS.Timeout;
+  private humidityDeadline?: number;
 
   constructor(device: BlueAirDeviceStatus) {
     super();
@@ -82,6 +86,45 @@ export class BlueAirDevice extends EventEmitter {
     };
 
     this.on("update", this.updateState.bind(this));
+    this.updateHumidity(device.sensorData.humidity, device.mqttHumidityAt);
+  }
+
+  get humidity(): number | undefined {
+    if (
+      this.humidityDeadline !== undefined &&
+      performance.now() >= this.humidityDeadline
+    ) {
+      return undefined;
+    }
+    return this.sensorData.humidity;
+  }
+
+  clearLiveHumidity(): void {
+    if (this.humidityDeadline !== undefined) {
+      this.updateHumidity(undefined);
+    }
+  }
+
+  // The sensor stream is independent of the REST poll and control-write mutex.
+  updateHumidity(value: number | undefined, receivedAt?: number): void {
+    clearTimeout(this.humidityTimer);
+    this.humidityDeadline = undefined;
+    if (receivedAt !== undefined) {
+      const remaining = receivedAt + HUMIDITY_TTL - performance.now();
+      if (remaining > 0) {
+        this.humidityDeadline = receivedAt + HUMIDITY_TTL;
+        this.humidityTimer = setTimeout(
+          () => this.clearLiveHumidity(),
+          Math.ceil(remaining),
+        ).unref();
+      } else {
+        value = undefined;
+      }
+    }
+    if (this.sensorData.humidity !== value) {
+      this.sensorData.humidity = value;
+      this.emit("stateUpdated", { humidity: value });
+    }
   }
 
   private hasChanges(changes: PendingChanges): boolean {
@@ -164,7 +207,12 @@ export class BlueAirDevice extends EventEmitter {
       }
     }
     for (const [k, v] of Object.entries(newState.sensorData)) {
-      if (this.sensorData[k] !== v) {
+      if (k === "humidity") {
+        this.updateHumidity(
+          newState.sensorData.humidity,
+          newState.mqttHumidityAt,
+        );
+      } else if (this.sensorData[k] !== v) {
         changedSensorData[k] = v;
         if (k === "pm2_5" || k === "pm10" || k === "voc") {
           changedSensorData.aqi = this.calculateAqi();

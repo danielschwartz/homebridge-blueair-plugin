@@ -1,3 +1,4 @@
+import { validHumidity } from "./api/HumidityFeed";
 import { FullBlueAirDeviceState } from "./api/BlueAirAwsApi";
 import {
   CharacteristicValue,
@@ -110,7 +111,16 @@ export class BlueAirAccessory {
     this.setupAccessoryInformation();
     this.setupMainService();
     this.setupOptionalServices();
+    if (this.supportsLiveHumidity) {
+      this.updateCurrentHumidity();
+    }
     this.setupEventListeners();
+  }
+
+  private get supportsLiveHumidity(): boolean {
+    return (
+      this.deviceType === "humidifier" || this.capabilities.hasHumidityTarget
+    );
   }
 
   private initCapabilities() {
@@ -118,6 +128,7 @@ export class BlueAirAccessory {
       this.device.state,
       this.device.sensorData,
     );
+    this.capabilities.hasHumidity ||= this.supportsLiveHumidity;
     this.platform.log.info(
       `[${this.device.name}] Detected capabilities: ${formatCapabilities(this.capabilities)}`,
     );
@@ -221,9 +232,7 @@ export class BlueAirAccessory {
 
     // Add humidity to main control screen if available
     if (this.capabilities.hasHumidity) {
-      this.service
-        .getCharacteristic(this.platform.Characteristic.CurrentRelativeHumidity)
-        .onGet(this.getCurrentRelativeHumidity.bind(this));
+      this.setupHumidityReading(this.service);
     }
   }
 
@@ -237,9 +246,7 @@ export class BlueAirAccessory {
       this.configDev.name,
     );
 
-    this.service
-      .getCharacteristic(this.platform.Characteristic.CurrentRelativeHumidity)
-      .onGet(this.getCurrentRelativeHumidity.bind(this));
+    this.setupHumidityReading(this.service);
 
     // RelativeHumidityHumidifierThreshold for target humidity
     this.service
@@ -440,17 +447,13 @@ export class BlueAirAccessory {
       () => {},
     );
 
-    // Humidity sensor - only if device has humidity data
+    // Keep the optional sensor while a known humidifier waits for a sample.
     this.setupOptionalService(
       S.HumiditySensor,
       "Humidity",
       "Humidity",
       this.capabilities.hasHumidity && this.configDev.humiditySensor !== false,
-      (svc) => {
-        svc
-          .getCharacteristic(C.CurrentRelativeHumidity)
-          .onGet(this.getCurrentRelativeHumidity.bind(this));
-      },
+      (svc) => this.setupHumidityReading(svc),
     );
 
     // Air quality sensor - only if device has air quality data
@@ -1039,39 +1042,51 @@ export class BlueAirAccessory {
     return null;
   }
 
-  private currentHumidity(): number | undefined {
-    const data = this.device.sensorData;
-    if (
-      this.deviceType === "humidifier" &&
-      Object.prototype.hasOwnProperty.call(data, "humidity") &&
-      data.humidity === undefined
-    ) {
-      // The API includes an explicit undefined when the live fallback has no sample.
-      return undefined;
+  private setupHumidityReading(service: Service): void {
+    const characteristic = service.getCharacteristic(
+      this.platform.Characteristic.CurrentRelativeHumidity,
+    );
+    characteristic.onGet(this.getCurrentRelativeHumidity.bind(this));
+    if (this.supportsLiveHumidity) {
+      // HAP-NodeJS 0.14 coerces null from onGet to zero or the previous
+      // reading. Return null at the HAP read boundary only when unavailable.
+      const read = characteristic.handleGetRequest.bind(characteristic);
+      characteristic.handleGetRequest = (...args) =>
+        this.getCurrentRelativeHumidity() === null
+          ? Promise.resolve(null)
+          : read(...args);
     }
-    return Math.max(0, Math.min(100, data.humidity || 0));
-  }
-
-  private humidityUnavailable() {
-    const { HapStatusError, HAPStatus } = this.platform.api.hap;
-    return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }
 
   private updateCurrentHumidity(): void {
     const C = this.platform.Characteristic.CurrentRelativeHumidity;
-    const value = this.currentHumidity() ?? this.humidityUnavailable();
-    this.service.getCharacteristic(C).updateValue(value);
-    this.getOptionalService("Humidity")
-      ?.getCharacteristic(C)
-      .updateValue(value);
+    const value = this.getCurrentRelativeHumidity();
+    for (const service of [this.service, this.getOptionalService("Humidity")]) {
+      const characteristic = service?.getCharacteristic(C);
+      if (!characteristic) {
+        continue;
+      }
+      if (value !== null) {
+        characteristic.updateValue(value);
+      } else if (characteristic.value !== null) {
+        // updateValue(null) also substitutes the previous number.
+        const oldValue = characteristic.value;
+        characteristic.value = null;
+        characteristic.emit("change", {
+          oldValue,
+          newValue: null,
+          reason: this.platform.api.hap.ChangeReason.UPDATE,
+        });
+      }
+    }
   }
 
-  getCurrentRelativeHumidity(): CharacteristicValue {
-    const value = this.currentHumidity();
-    if (value === undefined) {
-      throw this.humidityUnavailable();
+  getCurrentRelativeHumidity(): number | null {
+    const value = this.device.humidity;
+    if (this.supportsLiveHumidity) {
+      return validHumidity(value) ? value : null;
     }
-    return value;
+    return Math.max(0, Math.min(100, value || 0));
   }
 
   /**
@@ -1084,7 +1099,7 @@ export class BlueAirAccessory {
       return;
     }
 
-    const currentHumidity = this.device.sensorData.humidity;
+    const currentHumidity = this.device.humidity;
     if (currentHumidity === undefined) {
       this.platform.log.debug(
         `[${this.device.name}] Cannot sync humidity: no current humidity data`,
@@ -1192,7 +1207,7 @@ export class BlueAirAccessory {
       return;
     } // respect recent manual change
 
-    const current = (this.device.sensorData.humidity ?? 0) as number;
+    const current = this.device.humidity ?? 0;
     const target = this.getTargetRelativeHumidity() as number;
     if (current === 0) {
       return;

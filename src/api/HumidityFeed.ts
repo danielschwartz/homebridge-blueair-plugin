@@ -1,5 +1,5 @@
 import type { Logger } from "homebridge";
-import { connect, MqttClient } from "mqtt";
+import { ClientSubscribeCallback, connect, MqttClient } from "mqtt";
 import { performance } from "node:perf_hooks";
 
 // Broker endpoints and sensor topic: github.com/dahlb/blueair_api/blob/main/docs/mqtt.md
@@ -15,12 +15,17 @@ const authKeys = ["Name", "Signature", "Token"].map(
 export const validHumidity = (value: unknown): value is number =>
   typeof value === "number" && value >= 0 && value <= 100;
 
+export type HumiditySample = { value: number; at: number };
+export const HUMIDITY_TTL = 120_000;
+
 export class HumidityFeed {
+  onSample?: (id: string, sample: HumiditySample) => void;
+  private subackTimer?: NodeJS.Timeout;
   private client?: MqttClient;
   private timer?: NodeJS.Timeout;
   private headers?: Record<string, string>;
   private subscriptions: string[] = [];
-  private samples = new Map<string, { value: number; at: number }>();
+  private samples = new Map<string, HumiditySample>();
   private closed = false;
   private warned = false;
 
@@ -81,24 +86,51 @@ export class HumidityFeed {
       });
       this.client = client;
       const subscribe = () => {
-        if (client.connected) {
-          client.subscribe(topics);
+        if (this.client !== client || !client.connected || this.subackTimer) {
+          return;
         }
-      };
-      client.on("connect", () => {
-        if (this.client === client) {
-          this.warned = false;
-          subscribe();
-        }
-      });
-      // MQTT.js can close without emitting an error on a rejected WebSocket upgrade.
-      const onFailure = () => {
-        if (this.client === client) {
+        // A lost SUBACK must not leave pending subscriptions piling up.
+        const timeout = setTimeout(() => {
+          this.clearSubscriptionTimeout();
+          this.warnUnavailable();
+          client.stream.destroy(); // Let MQTT.js reconnect.
+        }, 10_000).unref();
+        this.subackTimer = timeout;
+        const onSubscribe: ClientSubscribeCallback = (error, grants) => {
+          if (this.subackTimer !== timeout) {
+            return;
+          }
+          this.clearSubscriptionTimeout();
+          if (
+            error ||
+            grants?.length !== topics.length ||
+            grants.some(({ qos }) => qos >= 128)
+          ) {
+            this.warnUnavailable();
+          } else {
+            this.warned = false;
+          }
+        };
+        try {
+          client.subscribe(topics, onSubscribe);
+        } catch {
+          this.clearSubscriptionTimeout();
           this.warnUnavailable();
         }
       };
-      client.on("error", onFailure);
-      client.on("close", onFailure);
+      client.on("connect", subscribe);
+      // MQTT.js can close without emitting an error on a rejected WebSocket upgrade.
+      client.on("error", () => {
+        if (this.client === client) {
+          this.warnUnavailable();
+        }
+      });
+      client.on("close", () => {
+        if (this.client === client) {
+          this.clearSubscriptionTimeout();
+          this.warnUnavailable();
+        }
+      });
       // Renew the device-side streaming TTL.
       this.timer = setInterval(subscribe, 60_000).unref();
       client.on("message", (topic, payload, packet) => {
@@ -109,19 +141,20 @@ export class HumidityFeed {
         ) {
           return;
         }
+        let sensors: unknown;
         try {
-          const sensors: unknown = JSON.parse(payload.toString());
-          const reading =
-            Array.isArray(sensors) &&
-            sensors.find((s) => s?.n === "h" && validHumidity(s.v));
-          if (reading) {
-            this.samples.set(topic, {
-              value: reading.v,
-              at: performance.now(),
-            });
-          }
+          sensors = JSON.parse(payload.toString());
         } catch {
-          // Ignore malformed sensor payloads.
+          return;
+        }
+        const reading =
+          Array.isArray(sensors) &&
+          sensors.find((s) => s?.n === "h" && validHumidity(s.v));
+        if (reading) {
+          const sample = { value: reading.v, at: performance.now() };
+          this.samples.set(topic, sample);
+          this.warned = false;
+          this.onSample?.(topic.split("/")[1], sample);
         }
       });
     } catch {
@@ -130,9 +163,13 @@ export class HumidityFeed {
   }
 
   read(id: string): number | undefined {
+    return this.readSample(id)?.value;
+  }
+
+  readSample(id: string): HumiditySample | undefined {
     const sample = this.samples.get(`d/${id}/s/5s`);
-    return sample && performance.now() - sample.at < 120_000
-      ? sample.value
+    return sample && performance.now() - sample.at < HUMIDITY_TTL
+      ? sample
       : undefined;
   }
 
@@ -152,7 +189,13 @@ export class HumidityFeed {
     }
   }
 
+  private clearSubscriptionTimeout(): void {
+    clearTimeout(this.subackTimer);
+    this.subackTimer = undefined;
+  }
+
   private disconnect(): void {
+    this.clearSubscriptionTimeout();
     clearInterval(this.timer);
     const client = this.client;
     this.client = undefined;

@@ -63,9 +63,22 @@ export class BlueAirPlatform
       this.platformConfig.password,
       this.platformConfig.region,
       log,
-      true,
+      {
+        ids: this.platformConfig.devices
+          .filter((device) => this.isHumidifierDevice(device))
+          .map(({ id }) => id),
+        onSample: (id, sample) =>
+          this.devices
+            .find((d) => d.id === id)
+            ?.updateHumidity(sample.value, sample.at),
+      },
     );
-    this.api.on("shutdown", () => this.blueAirApi.close());
+    this.api.on("shutdown", () => {
+      this.blueAirApi.close();
+      for (const device of this.devices) {
+        device.clearLiveHumidity();
+      }
+    });
 
     this.api.on("didFinishLaunching", async () => {
       // Skip API initialization if credentials are missing (first-time setup)
@@ -105,6 +118,11 @@ export class BlueAirPlatform
         this.platformConfig.accountUuid,
         this.existingUuids,
       );
+      for (const known of this.devices) {
+        if (!devices.some(({ id }) => known.id === id)) {
+          known.clearLiveHumidity();
+        }
+      }
       for (const device of devices) {
         const blueAirDevice = this.devices.find((d) => d.id === device.id);
         if (!blueAirDevice) {
@@ -356,6 +374,7 @@ export class BlueAirPlatform
     model?: string;
     name?: string;
     type?: string;
+    targetHumidityAttribute?: string;
   }): boolean {
     const deviceName = (
       deviceConfig.model ||
@@ -366,6 +385,7 @@ export class BlueAirPlatform
 
     // Check device type first (from API)
     if (
+      deviceConfig.targetHumidityAttribute ||
       deviceType.includes(DEVICE_TYPES.HUMIDIFIER) ||
       deviceType.includes("humidity")
     ) {
@@ -376,6 +396,7 @@ export class BlueAirPlatform
     const humidifierPatterns = [
       "humidifier",
       "humidify",
+      "dreamwell",
       "moisture",
       "hygrostat",
     ];
