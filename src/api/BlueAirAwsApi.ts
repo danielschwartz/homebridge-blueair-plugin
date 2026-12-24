@@ -122,7 +122,7 @@ export default class BlueAirAwsApi {
   ) {
     const config = getAwsConfig(region);
     if (enableHumidityFeed) {
-      this.humidityFeed = new HumidityFeed(config.awsRegion);
+      this.humidityFeed = new HumidityFeed(config.awsRegion, logger);
     }
     this.blueAirApiUrl = `https://${config.restApiId}.execute-api.${config.awsRegion}.amazonaws.com/prod/c`;
 

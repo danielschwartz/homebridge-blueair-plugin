@@ -51,7 +51,7 @@
     "@homebridge/plugin-ui-utils": "^1.0.3",
     "async-mutex": "^0.5.0",
     "lodash": "^4.17.21",
-    "mqtt": "5.18.0"
+    "mqtt": "^5.18.1"
   },
   "homebridge": {
     "ui": "homebridge-ui/server.js"

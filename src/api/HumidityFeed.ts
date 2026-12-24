@@ -1,3 +1,4 @@
+import type { Logger } from "homebridge";
 import { connect, MqttClient } from "mqtt";
 import { performance } from "node:perf_hooks";
 
@@ -21,9 +22,11 @@ export class HumidityFeed {
   private subscriptions: string[] = [];
   private samples = new Map<string, { value: number; at: number }>();
   private closed = false;
+  private warned = false;
 
   constructor(
     private readonly region: string,
+    private readonly logger: Pick<Logger, "warn">,
     private readonly open = connect,
   ) {}
 
@@ -49,16 +52,19 @@ export class HumidityFeed {
       .sort();
     if (topics.join() !== this.subscriptions.join()) {
       this.disconnect();
+      for (const topic of this.samples.keys()) {
+        if (!topics.includes(topic)) {
+          this.samples.delete(topic);
+        }
+      }
       this.subscriptions = topics;
     }
     const broker = brokers[this.region];
-    if (
-      this.closed ||
-      this.client ||
-      !broker ||
-      !this.headers ||
-      !topics.length
-    ) {
+    if (this.closed || this.client || !topics.length) {
+      return;
+    }
+    if (!broker || !this.headers) {
+      this.warnUnavailable();
       return;
     }
     try {
@@ -79,10 +85,22 @@ export class HumidityFeed {
           client.subscribe(topics);
         }
       };
-      client.on("connect", subscribe);
+      client.on("connect", () => {
+        if (this.client === client) {
+          this.warned = false;
+          subscribe();
+        }
+      });
+      // MQTT.js can close without emitting an error on a rejected WebSocket upgrade.
+      const onFailure = () => {
+        if (this.client === client) {
+          this.warnUnavailable();
+        }
+      };
+      client.on("error", onFailure);
+      client.on("close", onFailure);
       // Renew the device-side streaming TTL.
       this.timer = setInterval(subscribe, 60_000).unref();
-      client.on("error", () => {}); // Keep REST working; do not log handshake details.
       client.on("message", (topic, payload, packet) => {
         if (
           this.client !== client ||
@@ -107,7 +125,7 @@ export class HumidityFeed {
         }
       });
     } catch {
-      // A feed setup failure must not interrupt REST.
+      this.warnUnavailable();
     }
   }
 
@@ -122,6 +140,16 @@ export class HumidityFeed {
     this.closed = true;
     this.headers = undefined;
     this.disconnect();
+    this.samples.clear();
+  }
+
+  private warnUnavailable(): void {
+    if (!this.warned) {
+      this.warned = true;
+      this.logger.warn(
+        "MQTT humidity feed unavailable. REST polling continues.",
+      );
+    }
   }
 
   private disconnect(): void {
@@ -129,6 +157,5 @@ export class HumidityFeed {
     const client = this.client;
     this.client = undefined;
     client?.end(true);
-    this.samples.clear();
   }
 }
